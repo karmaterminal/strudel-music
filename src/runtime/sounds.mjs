@@ -118,7 +118,7 @@ export function makeNoise(type, length) {
 }
 
 // mulberry32: a small seeded generator of floats in [0, 1).
-function mulberry32(seed) {
+export function mulberry32(seed) {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -135,14 +135,38 @@ export function isStrudelProblem({ message, type } = {}) {
   return type === 'error' || type === 'warning' || /^\[(warn|voicing)\]/.test(String(message));
 }
 
+// The controls Strudel's audio engine acts on (superdough 1.1.0: superdough.mjs, sampler.mjs,
+// synth.mjs, helpers.mjs and zzfx.mjs) that neither renderer plays (#68). An event that carries
+// one plays without it. Controls superdough ignores as well, such as `color`, pass silently.
+export const UNPLAYED_CONTROLS = new Set([
+  'bank', 'source', 'postgain', 'velocity', 'density', 'channels', 'nudge', 'cut', 'ir',
+  // Filter types and envelopes, the band pass, the vowel filter and the phaser
+  'ftype', 'fanchor', 'drive',
+  'lpenv', 'lpattack', 'lpdecay', 'lpsustain', 'lprelease',
+  'hpenv', 'hpattack', 'hpdecay', 'hpsustain', 'hprelease',
+  'bandf', 'bandq', 'bpenv', 'bpattack', 'bpdecay', 'bpsustain', 'bprelease',
+  'vowel', 'phaser', 'phaserdepth', 'phasersweep', 'phasercenter',
+  // Waveshaping other than distort, and the per-event compressor
+  'coarse', 'crush', 'shape', 'shapevol',
+  'compressor', 'compressorRatio', 'compressorKnee', 'compressorAttack', 'compressorRelease',
+  // Synth controls: the pitch envelope, vibrato, FM, supersaw voices and mixed-in noise
+  'penv', 'pattack', 'pdecay', 'psustain', 'prelease', 'pcurve', 'panchor', 'vib', 'vibmod',
+  'fmh', 'fmi', 'fmenv', 'fmattack', 'fmdecay', 'fmsustain', 'fmrelease', 'fmvelocity', 'fmwave',
+  'unison', 'spread', 'detune', 'noise',
+  // ZzFX
+  'zzfx', 'zrand', 'curve', 'slide', 'deltaSlide', 'pitchJump', 'pitchJumpTime', 'lfo', 'znoise',
+  'zmod', 'zcrush', 'zdelay', 'tremolo',
+]);
+
 /**
  * Collects what a render can't play as written: sound names with no sample or synth, events
- * the renderer drops, and Strudel's warnings. `unplayable` says what the renderer does with an
- * unknown sound, for the report.
+ * the renderer drops, controls it doesn't play, and Strudel's warnings. `unplayable` says what
+ * the renderer does with an unknown sound, for the report.
  */
 export function trackProblems({ unplayable }) {
   const sounds = new Map();   // sound name → events
   const drops = new Map();    // reason → events
+  const controls = new Map(); // control → events that play without it
   const strudel = new Set();  // Strudel messages, once each
   return {
     // The renderers' `document.dispatchEvent` stub passes every event here.
@@ -161,6 +185,12 @@ export function trackProblems({ unplayable }) {
     dropped(reason) {
       drops.set(reason, (drops.get(reason) ?? 0) + 1);
     },
+    // An event about to play: counts the controls in it that the renderer won't play.
+    controls(value) {
+      for (const [name, setting] of Object.entries(value)) {
+        if (setting !== undefined && UNPLAYED_CONTROLS.has(name)) controls.set(name, (controls.get(name) ?? 0) + 1);
+      }
+    },
     // Prints one line per problem and returns how many kinds there were.
     report() {
       for (const [sound, n] of sounds) {
@@ -169,10 +199,13 @@ export function trackProblems({ unplayable }) {
       for (const [reason, n] of drops) {
         console.warn(`  ⚠️ Dropped ${n} event${n === 1 ? '' : 's'}: ${reason}`);
       }
+      for (const [name, n] of controls) {
+        console.warn(`  ⚠️ Not played here: "${name}" (${n} event${n === 1 ? '' : 's'} play${n === 1 ? 's' : ''} without it)`);
+      }
       for (const message of strudel) {
         console.warn(`  ⚠️ Strudel: ${message}`);
       }
-      return sounds.size + drops.size + strudel.size;
+      return sounds.size + drops.size + controls.size + strudel.size;
     },
   };
 }

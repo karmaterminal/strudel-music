@@ -7,7 +7,8 @@
  *          [--strict] [--samples=<dir>]
  *
  * --strict exits with status 2, after writing the file, if any event names a sound with no
- * sample or synth, any event is dropped, or Strudel logs a warning or error for the pattern.
+ * sample or synth, any event is dropped, an event carries a control this renderer doesn't play
+ * (sounds.mjs UNPLAYED_CONTROLS), or Strudel logs a warning or error for the pattern.
  * --samples reads sample banks from <dir> instead of the repo's samples/.
  */
 
@@ -17,6 +18,10 @@ import path from 'path';
 import {
   findBank, pickSample, decodeWav, NOISES, makeNoise, trackProblems, samplePlayback, envelopeAt,
 } from './sounds.mjs';
+import {
+  eventFilters, makeBiquad, eventDistortion, eventDelay, makeFeedbackDelay,
+  nextRoom, roomKey, reverbImpulse, convolverScale, makeStreamConvolver,
+} from './effects.mjs';
 
 const require = createRequire(import.meta.url);
 const problems = trackProblems({ unplayable: 'dropped' });
@@ -552,6 +557,124 @@ function pitchShiftBuffer(sampleBuf, semitones, percussive) {
 // The output frame where a cycle starts. Chunks meet exactly, so their frames add up.
 const frameAt = (cycle, cps) => Math.round(cycle / cps * sampleRate);
 
+// The whole piece. Chunks, delays and reverbs all add into it, so an echo or a reverb tail that
+// starts in one chunk carries on into the next.
+const totalFrames = frameAt(totalCycles, actualCps);
+const mixL = new Float32Array(totalFrames);
+const mixR = new Float32Array(totalFrames);
+
+// ── Effects: superdough's filters, distortion, delay and reverb (effects.mjs, #68) ──
+
+// One delay per orbit, as in superdough. Each event that sends to it sets its time and feedback
+// from the frame where it starts.
+const delays = new Map(); // orbit → { line, changes: [[frame, settings], ...] not yet applied }
+function delayFor(orbit) {
+  if (!delays.has(orbit)) delays.set(orbit, { line: makeFeedbackDelay(sampleRate), changes: [] });
+  return delays.get(orbit);
+}
+
+// superdough keeps one reverb per orbit and rebuilds it when an event asks for another room.
+// Here each room has its own, so a tail rings out in the room it started in (effects.mjs).
+const rooms = new Map();   // orbit → its room now
+const reverbs = new Map(); // room key → { convolver, origin: the frame its stream starts at }
+function reverbFor(orbit, v) {
+  const room = nextRoom(rooms.get(orbit), v);
+  rooms.set(orbit, room);
+  const key = roomKey(room);
+  if (!reverbs.has(key)) {
+    const impulse = reverbImpulse(room, sampleRate);
+    reverbs.set(key, { convolver: makeStreamConvolver(impulse, convolverScale(impulse, sampleRate)), origin: null });
+  }
+  return key;
+}
+
+// What happens to an event after its envelope and gain, in superdough's order: its filters, its
+// distortion, the pan, then the output and its sends to its orbit's delay and reverb. Returns,
+// for each chunk's mix, a function that takes the event's left and right at a frame of the chunk.
+// A mono event (left and right the same) goes through one set of filters.
+function effectStage(hap, v, cps, { panL, panR }, mono) {
+  // A lowpass, a highpass, or both, each one filter per channel
+  const [f1L, f2L] = eventFilters(v).map(([type, frequency, q]) => makeBiquad(type, frequency, q, sampleRate));
+  const [f1R, f2R] = mono ? [] : eventFilters(v).map(([type, frequency, q]) => makeBiquad(type, frequency, q, sampleRate));
+  const shaper = eventDistortion(v);
+  const orbit = String(v.orbit ?? 1);
+  const delay = eventDelay(v);
+  if (delay) delayFor(orbit).changes.push([Math.ceil(hap.whole.begin / cps * sampleRate), delay]);
+  const room = Number(v.room) > 0 ? reverbFor(orbit, v) : null;
+  // superdough pans only an event with a pan, so without one the sends get it as it is.
+  const [sendL, sendR] = v.pan === undefined ? [1, 1] : [panL, panR];
+  const toDelay = delay ? [sendL * delay.amount, sendR * delay.amount] : null;
+  const toRoom = room ? [sendL * Number(v.room), sendR * Number(v.room)] : null;
+
+  return ({ left, right, bus }) => {
+    if (!f1L && !shaper && !toDelay && !toRoom) {
+      return (i, l, r) => { left[i] += l * panL; right[i] += r * panR; };
+    }
+    const delayBus = toDelay ? bus(`delay:${orbit}`) : null;
+    const roomBus = toRoom ? bus(`room:${room}`) : null;
+    const [dL, dR] = toDelay ?? [0, 0];
+    const [rL, rR] = toRoom ?? [0, 0];
+    return (i, l, r) => {
+      if (f1L) {
+        l = f1L(l);
+        if (f2L) l = f2L(l);
+        if (mono) r = l;
+        else {
+          r = f1R(r);
+          if (f2R) r = f2R(r);
+        }
+      }
+      if (shaper) {
+        l = shaper(l);
+        r = mono ? l : shaper(r);
+      }
+      left[i] += l * panL;
+      right[i] += r * panR;
+      if (delayBus) {
+        delayBus.left[i] += l * dL;
+        delayBus.right[i] += r * dR;
+      }
+      if (roomBus) {
+        roomBus.left[i] += l * rL;
+        roomBus.right[i] += r * rR;
+      }
+    };
+  };
+}
+
+// After a chunk's voices: the delays run over its frames, and the reverbs take its sends.
+function runEffects(first, end, buses) {
+  const echo = [0, 0];
+  for (const [orbit, delay] of delays) {
+    const bus = buses.get(`delay:${orbit}`);
+    // Settings in time order; of two at the same frame, the later event's wins, as with
+    // setValueAtTime.
+    const changes = delay.changes.sort((a, b) => a[0] - b[0]);
+    let next = 0;
+    for (let f = first; f < end; f++) {
+      while (next < changes.length && changes[next][0] <= f) delay.line.set(changes[next++][1]);
+      delay.line.step(bus ? bus.left[f - first] : 0, bus ? bus.right[f - first] : 0, echo);
+      mixL[f] += echo[0];
+      mixR[f] += echo[1];
+    }
+    delay.changes = changes.slice(next);
+  }
+  let silence = null;
+  for (const [key, reverb] of reverbs) {
+    reverb.origin ??= first;
+    const bus = buses.get(`room:${key}`) ?? (silence ??= { left: new Float32Array(end - first), right: new Float32Array(end - first) });
+    reverb.convolver.write(bus.left, bus.right, (offset, left, right) => addToMix(reverb.origin + offset, left, right));
+  }
+}
+
+function addToMix(at, left, right) {
+  const n = Math.min(left.length, totalFrames - at);
+  for (let j = 0; j < n; j++) {
+    mixL[at + j] += left[j];
+    mixR[at + j] += right[j];
+  }
+}
+
 // Samples played backwards (a negative speed), reversed once each.
 const reversedData = new Map();
 function reversedChannels(buf) {
@@ -561,7 +684,8 @@ function reversedChannels(buf) {
 
 // A sample event, played as superdough plays it (sounds.mjs samplePlayback), or null if it
 // plays nothing.
-function sampleVoice(hap, v, sound, sampleBuf, cps, { gain, panL, panR }) {
+function sampleVoice(hap, v, sound, sampleBuf, cps, level) {
+  const { gain } = level;
   // ── Pitch-shift logic ──
   // Determine if we need to pitch-shift this sample
   let activeBuf = sampleBuf;
@@ -603,6 +727,7 @@ function sampleVoice(hap, v, sound, sampleBuf, cps, { gain, panL, panR }) {
   }, problems.strudelWarning);
   if (!play) return null; // speed(0), or an end before its begin: superdough plays nothing
 
+  const stage = effectStage(hap, v, cps, level, activeBuf.channels === 1);
   const data = play.reverse ? reversedChannels(activeBuf) : activeBuf.data;
   const length = activeBuf.length;
   const rate = activeBuf.sampleRate; // buffer frames per second of buffer time
@@ -617,7 +742,8 @@ function sampleVoice(hap, v, sound, sampleBuf, cps, { gain, panL, panR }) {
 
   return {
     endFrame: Math.ceil((start + play.stop) * sampleRate),
-    render(left, right, first, end) {
+    render(mix, first, end) {
+      const out = stage(mix);
       const from = Math.max(first, Math.ceil(start * sampleRate));
       const to = Math.min(end, this.endFrame);
       for (let f = from; f < to; f++) {
@@ -632,9 +758,8 @@ function sampleVoice(hap, v, sound, sampleBuf, cps, { gain, panL, panR }) {
           break; // the sample has played to its end
         }
         const env = envelopeAt(play.envelope, t) * gain;
-        const l = read(0, pos);
-        left[f - first] += l * env * panL;
-        right[f - first] += (activeBuf.channels > 1 ? read(1, pos) : l) * env * panR;
+        const l = read(0, pos) * env;
+        out(f - first, l, activeBuf.channels > 1 ? read(1, pos) * env : l);
       }
     },
   };
@@ -642,7 +767,8 @@ function sampleVoice(hap, v, sound, sampleBuf, cps, { gain, panL, panR }) {
 
 // A synth or noise event. Its envelope and phase run from the event's start, whichever chunk
 // renders them.
-function synthVoice(hap, v, sound, cps, { gain, panL, panR }) {
+function synthVoice(hap, v, sound, cps, level) {
+  const { gain } = level;
   // note 0 is MIDI note 0, so test for presence, not truthiness.
   let freq = v.freq || (v.note !== undefined ? noteToFreq(v.note) : 440);
   if (!freq) freq = 440; // a NaN note falls back, as in offline-render-v2
@@ -653,11 +779,15 @@ function synthVoice(hap, v, sound, cps, { gain, panL, panR }) {
   const sustain = v.sustain ?? 0.7;
   const release = v.release ?? 0.3;
   const start = hap.whole.begin / cps;
-  const hapDur = (hap.whole.end - hap.whole.begin) / cps;
+  // How long superdough holds the note: the event's length, times clip (legato) if it has one,
+  // or its duration if it sets one (Strudel's hap.duration).
+  const hapDur = Number(hap.duration) / cps;
+  const stage = effectStage(hap, v, cps, level, true);
 
   return {
     endFrame: Math.ceil((start + hapDur + 0.01) * sampleRate),
-    render(left, right, first, end) {
+    render(mix, first, end) {
+      const out = stage(mix);
       const from = Math.max(first, Math.ceil(start * sampleRate));
       const to = Math.min(end, this.endFrame);
       for (let f = from; f < to; f++) {
@@ -686,8 +816,7 @@ function synthVoice(hap, v, sound, cps, { gain, panL, panR }) {
           }
         }
 
-        left[f - first] += sample * env * panL;
-        right[f - first] += sample * env * panR;
+        out(f - first, sample * env, sample * env);
       }
     },
   };
@@ -714,10 +843,15 @@ function makeVoice(hap, cps) {
     problems.dropped(`couldn't read ${sampleBuf.unreadable}`);
     return null;
   }
-  if (sampleBuf) return sampleVoice(hap, v, sound, sampleBuf, cps, level);
-  if (waveMap[sound] || NOISES.includes(sound)) return synthVoice(hap, v, sound, cps, level);
-  problems.unknownSound(sound);
-  return null;
+  let voice;
+  if (sampleBuf) voice = sampleVoice(hap, v, sound, sampleBuf, cps, level);
+  else if (waveMap[sound] || NOISES.includes(sound)) voice = synthVoice(hap, v, sound, cps, level);
+  else {
+    problems.unknownSound(sound);
+    return null;
+  }
+  if (voice) problems.controls(v);
+  return voice;
 }
 
 // Voices still sounding at the end of the last chunk rendered.
@@ -726,15 +860,27 @@ let voices = [];
 function renderChunk(startCycle, endCycle, pattern, cps) {
   const first = frameAt(startCycle, cps);
   const end = frameAt(endCycle, cps);
-  const left = new Float32Array(end - first);
-  const right = new Float32Array(end - first);
+  // What the chunk's events send to each delay and reverb, made when the first one does.
+  const buses = new Map();
+  const mix = {
+    left: mixL.subarray(first, end),
+    right: mixR.subarray(first, end),
+    bus(id) {
+      if (!buses.has(id)) buses.set(id, { left: new Float32Array(end - first), right: new Float32Array(end - first) });
+      return buses.get(id);
+    },
+  };
 
   // Strudel's scheduler passes the tempo with each query (cyclist.mjs); loopAt, fit and splice
-  // read it to fit a sample to its cycles.
+  // read it to fit a sample to its cycles. It plays events in time order, which is the order an
+  // orbit's delay and reverb settings change in.
   const haps = pattern.queryArc(startCycle, endCycle, { _cps: cps });
+  const inOrder = haps.map((hap, i) => [hap, i])
+    .sort(([a, i], [b, j]) => (Number(a.whole?.begin ?? 0) - Number(b.whole?.begin ?? 0)) || i - j)
+    .map(([hap]) => hap);
   let scheduled = 0;
 
-  for (const hap of haps) {
+  for (const hap of inOrder) {
     // Strudel starts an event once, where it begins (cyclist.mjs). An event longer than what's
     // left of the chunk comes back in the next one too, without its onset: it is already playing.
     if (typeof hap.hasOnset === 'function' && !hap.hasOnset()) continue;
@@ -745,42 +891,36 @@ function renderChunk(startCycle, endCycle, pattern, cps) {
     }
   }
 
-  for (const voice of voices) voice.render(left, right, first, end);
+  for (const voice of voices) voice.render(mix, first, end);
   voices = voices.filter((voice) => voice.endFrame > end);
+  runEffects(first, end, buses);
 
-  return { left, right, scheduled, haps: haps.length };
+  return { scheduled, haps: haps.length };
 }
 
 // ── Main: chunk loop ──
 // Two-pass approach: render into float buffers, find peak, then normalize and write.
 console.log(`Rendering ${totalCycles} cycles in chunks of ${chunkSize}...`);
 
-const allFloatChunks = [];  // Store raw float data for normalization pass
 let totalScheduled = 0;
 let totalHaps = 0;
-let globalPeak = 0;
 
 for (let c = 0; c < totalCycles; c += chunkSize) {
   const end = Math.min(c + chunkSize, totalCycles);
-  const { left, right, scheduled, haps } = renderChunk(c, end, pattern, actualCps);
+  const { scheduled, haps } = renderChunk(c, end, pattern, actualCps);
   totalScheduled += scheduled;
   totalHaps += haps;
-  
-  // Track raw peak levels
-  for (let i = 0; i < left.length; i++) {
-    const al = Math.abs(left[i]);
-    const ar = Math.abs(right[i]);
-    if (al > globalPeak) globalPeak = al;
-    if (ar > globalPeak) globalPeak = ar;
-  }
-  
-  allFloatChunks.push({ left, right });
-  
+
   if ((c / chunkSize) % 5 === 0 || end >= totalCycles) {
     const pct = Math.round(end / totalCycles * 100);
     const memMB = Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
     console.log(`  [${pct}%] Cycles ${c}-${end}: ${scheduled} events scheduled (${memMB}MB heap)`);
   }
+}
+
+// The reverbs' last blocks
+for (const reverb of reverbs.values()) {
+  reverb.convolver.flush((offset, left, right) => addToMix(reverb.origin + offset, left, right));
 }
 
 console.log(`  Total: ${totalScheduled}/${totalHaps} haps scheduled`);
@@ -790,6 +930,14 @@ if (totalScheduled === 0) {
   console.error('  ❌ Nothing to render.');
   process.exit(1);
 }
+
+let globalPeak = 0;
+for (let i = 0; i < totalFrames; i++) {
+  const al = Math.abs(mixL[i]);
+  const ar = Math.abs(mixR[i]);
+  if (al > globalPeak) globalPeak = al;
+  if (ar > globalPeak) globalPeak = ar;
+}
 console.log(`  🔊 Raw peak: ${globalPeak.toFixed(4)} (${(20*Math.log10(globalPeak)).toFixed(1)} dBFS)`);
 
 // ── Normalize and convert to 16-bit PCM ──
@@ -798,24 +946,15 @@ const targetPeak = 0.708; // -3 dBTP
 const normGain = globalPeak > 0 ? targetPeak / globalPeak : 1.0;
 console.log(`  📐 Normalizing: gain = ${normGain.toFixed(6)} (${(20*Math.log10(normGain)).toFixed(1)} dB)`);
 
-const allPcmChunks = [];
-for (const { left, right } of allFloatChunks) {
-  const pcm = Buffer.alloc(left.length * 4);
-  for (let i = 0; i < left.length; i++) {
-    const l = Math.max(-1, Math.min(1, left[i] * normGain));
-    const r = Math.max(-1, Math.min(1, right[i] * normGain));
-    pcm.writeInt16LE(Math.round(l * 32767), i * 4);
-    pcm.writeInt16LE(Math.round(r * 32767), i * 4 + 2);
-  }
-  allPcmChunks.push(pcm);
+const pcm = Buffer.alloc(totalFrames * 4);
+for (let i = 0; i < totalFrames; i++) {
+  const l = Math.max(-1, Math.min(1, mixL[i] * normGain));
+  const r = Math.max(-1, Math.min(1, mixR[i] * normGain));
+  pcm.writeInt16LE(Math.round(l * 32767), i * 4);
+  pcm.writeInt16LE(Math.round(r * 32767), i * 4 + 2);
 }
 
-// Free float buffers
-allFloatChunks.length = 0;
-
-// ── Concatenate and write WAV ──
-const pcm = Buffer.concat(allPcmChunks);
-
+// ── Write WAV ──
 const wav = makeWav(pcm, sampleRate, 2, 16);
 writeFileSync(output, wav);
 const durationSec = pcm.length / 4 / sampleRate;

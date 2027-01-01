@@ -141,6 +141,25 @@ test('the problem report counts each kind once', () => {
   ]);
 });
 
+test('controls Strudel plays and the renderers do not go in the report; ones it ignores do not', () => {
+  const problems = trackProblems({ unplayable: 'dropped' });
+  problems.controls({ s: 'sine', note: 57, vowel: 'a', room: 0.4, hcutoff: 300, distort: 2 });
+  problems.controls({ s: 'sine', vowel: 'o', velocity: 0.5, color: 'red', octave: 3 });
+  problems.controls({ s: 'sine', crush: undefined }); // left unset
+  const lines = [];
+  const warn = console.warn;
+  console.warn = (line) => lines.push(line);
+  try {
+    assert.equal(problems.report(), 2);
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual(lines, [
+    '  ⚠️ Not played here: "vowel" (2 events play without it)',
+    '  ⚠️ Not played here: "velocity" (1 event plays without it)',
+  ]);
+});
+
 // superdough 1.1.0, sampler.mjs onTriggerSample and helpers.mjs getADSRValues / getParamADSR.
 test("a sample's envelope fills in what the event leaves out, as superdough does", () => {
   assert.deepEqual(sampleAdsr({}), [0.001, 0.001, 1, 0.01]);

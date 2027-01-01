@@ -7,7 +7,7 @@
 //   - DRONE floor at 0.02 (never fully silent — water always present)
 //   - Smooth section-boundary fades (4-bar ramps, no hard zeros)
 //   - MOTIF returns near end (bars 58-60) — one last fragment
-//   - Pitch-aware layering using bank-manifest.json:
+//   - Pitch-aware layering using hallur-bank-manifest.json (beside this file):
 //       Bank center: Cm / Eb major (i, III, IV)
 //       Bass roots: C3, Eb2/3, F3
 //       Other chroma: Cm triads, Eb triads, F triads
@@ -23,7 +23,7 @@ setcps(76 / 60 / 4)
 let slicePath = "https://ronan.dandelion.cult:8080/stems/hallur-slices/"
 
 // Pitch utility: semitone ratio for transposition
-// bank-manifest.json says bank center is Cm/Eb
+// hallur-bank-manifest.json says bank center is Cm/Eb
 // We keep most slices at native pitch since they're already in-family
 // Only transpose outliers
 const semi = (n) => Math.pow(2, n / 12)

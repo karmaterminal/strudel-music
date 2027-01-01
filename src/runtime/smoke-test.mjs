@@ -69,12 +69,13 @@ if (existsSync(compsDir)) {
   check(`Compositions found (${comps.length} files, need ≥5)`, comps.length >= 5);
 }
 
-// 7. Discord voice deps (optional)
+// 7. Discord voice deps. Only `dispatch.sh play` needs them, so without them the smoke test
+// says so and still passes (#72).
 try {
   await import('@discordjs/voice');
   check('@discordjs/voice (VC streaming)', true);
 } catch {
-  check('@discordjs/voice (VC streaming, optional)', false);
+  console.log('  ⚠️ @discordjs/voice is not installed: rendering works, but `play` (Discord voice) needs it');
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

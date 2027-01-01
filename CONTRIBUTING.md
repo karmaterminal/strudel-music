@@ -6,7 +6,8 @@ Agents: read [AGENTS.md](AGENTS.md) first.
 ## What we're looking for
 
 - **Compositions** that render cleanly (below)
-- **Renderer work:** one canonical renderer (#67), effects (#68)
+- **Renderer work:** one canonical renderer (#67), and more of Strudel's effects, such as `vowel`
+  or `crush`
 - **Rescued work** from old branches (#61)
 - **Documentation** that matches what the code does
 

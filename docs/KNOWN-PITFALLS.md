@@ -70,15 +70,18 @@ skip or replace, and the render still succeeds unless you pass `--strict`:
   render, and `--strict` turns the list into exit status 2. Strudel names such as `rd`, `sh` and
   `bell` have no bank here; `oh` and `rim` play Dirt-Samples' `ho` and `rm`. Check with
   `bash scripts/samples-manage.sh list`.
-- **Effects.** `.room()`, `.delay()`, `.hpf()`, `.distort()` and every other effect are ignored by
-  both renderers. `.lpf()` works only in `offline-render-v2.mjs` (#68).
+- **Effects.** Both renderers play `.lpf()`, `.hpf()`, `.distort()`, `.delay()` and `.room()` as
+  Strudel does (#68). Any other effect Strudel plays, such as `.vowel()`, `.crush()`, `.phaser()`,
+  `.velocity()` or `.bank()`, doesn't play here: the render lists it (`Not played here:
+  "vowel"`), and `--strict` fails on it. Strudel rebuilds an orbit's reverb when the room
+  changes and cuts its tail off; here each room has its own reverb, and the tail rings out.
 - **Octave-less note names.** `note("c e g")` renders an octave above Strudel (#67). Write `c3`.
 
 **Fix:** use the sounds and controls listed in `SKILL.md` § Write a composition, and render with
 `--strict` before posting.
 
 **Discovered:** 2026-10 audit. 9 of the 15 shipped compositions named missing sounds (fixed in
-#66), and all 15 use `.room()`.
+#66), and all 15 use `.room()` (played since #68).
 
 ## 6. A sample plays once, whatever its event's length
 

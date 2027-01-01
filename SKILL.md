@@ -37,9 +37,9 @@ with `--strict`:
 
 | | `chunked-render.mjs` (use this to compose) | `offline-render-v2.mjs` (`dispatch.sh`, `npm run render`) |
 |---|---|---|
-| Speed | about 1 s per minute of audio | up to about 1 s per second of audio |
+| Speed | about 2 to 8 s per minute of audio, most of it reverb | up to about 1 s per second of audio |
 | Unknown sound name | dropped, and listed after the render | played as a triangle tone (440 Hz unless the event has a note), and listed after the render |
-| `.lpf()` / `.cutoff()` | ignored | works |
+| Effects | `lpf`, `hpf`, `distort`, `delay`, `room` | the same, and a 6 kHz lowpass on every event without an `lpf` |
 | `note()` on a sample | shifted from the sample's root note (`samples/strudel.json`, the file name, or else C4) | root notes ignored: a MIDI number shifts from C4, a note name from C5 (`note("c4")` plays an octave down) |
 | Level | peak-normalized | compressor, 2 s fade-out |
 | Sample length | as in Strudel (§ Write a composition) | the same |
@@ -49,7 +49,7 @@ with `--strict`:
 node src/runtime/chunked-render.mjs assets/compositions/fog-and-starlight.js /tmp/fog.wav 32 --strict
 ffmpeg -i /tmp/fog.wav -codec:a libmp3lame -b:a 192k /tmp/fog.mp3 -y
 
-# Filter-heavy pieces, through offline-render-v2.mjs: input, cycles, BPM. A setcpm() in the
+# Through offline-render-v2.mjs, as dispatch.sh does: input, cycles, BPM. A setcpm() in the
 # file wins over the BPM.
 bash scripts/dispatch.sh render assets/compositions/fog-and-starlight.js 16 72
 # → fog-and-starlight.wav and .mp3 in $STRUDEL_TMP (default ~/.openclaw/workspace/strudel-renders)
@@ -57,7 +57,8 @@ bash scripts/dispatch.sh render assets/compositions/fog-and-starlight.js 16 72
 
 `--strict` (either renderer) still writes the file, then exits with status 2 if anything didn't
 play as written. The list it prints after the render names each sound with no sample or synth,
-each kind of dropped event, and every warning Strudel logged, such as `[warn]: Can't do arithmetic
+each kind of dropped event, each control Strudel plays that the renderer doesn't (`Not played
+here: "vowel"`), and every warning Strudel logged, such as `[warn]: Can't do arithmetic
 on control pattern.` (write `.add(note(12))`, not `.add(12)`) or `[tonal] incomplete scale`
 (write `"c:major:pentatonic"`, with colons). Fix those before you post.
 
@@ -121,9 +122,12 @@ Rules that keep a render honest:
   shows what's there.
 - **Use only controls that render:** `s`, `n`, `note`, `freq`, `gain`, `pan`, `speed`, `begin`,
   `end`, `clip`, `loop`, `loopBegin`, `loopEnd`, `loopAt`, and `attack`, `decay`, `sustain`,
-  `release`; also `lpf`/`cutoff` in `offline-render-v2.mjs`. `.room()`, `.delay()`, `.hpf()`,
-  `.distort()` and every other effect are silently ignored (#68). `.bank()` and `samples()` do
-  nothing.
+  `release`. Effects, as Strudel plays them (#68): `lpf` with `resonance`, `hpf` with
+  `hresonance`, `distort("3:0.5")` (amount, volume), `delay` with `delaytime` and
+  `delayfeedback`, `room` with `roomsize`, `roomfade`, `roomlp` and `roomdim`, and `orbit`. Each
+  room has its own reverb, whose tail rings out. Any other effect (`vowel`, `crush`, `shape`,
+  `phaser`, `velocity`, `.bank()` and so on) doesn't play, and the render names it. `samples()`
+  does nothing.
 - **A sample plays once, as in Strudel** (#75): from `begin` to `end` at its playback rate, even
   past the end of its event, so a short sample in a long event is a short sound. To fill the event,
   add `.loop(1)`. `.clip(1)` cuts a sample at the end of its event and `.clip(0.5)` halfway;

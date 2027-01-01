@@ -4,6 +4,10 @@
 
 ### Added
 - **A Claude Code plugin** (#71): `claude plugin marketplace add karmaterminal/strudel-music`, then `claude plugin install strudel-music@strudel-music`. Its one skill sets up a working copy of this repository in the plugin's data folder the first time someone asks for music, after asking them, then follows that copy's `SKILL.md`, so the plugin carries no second copy of the instructions. It shows the person any composition it didn't write or ship before rendering it. The plugin lives in `plugins/strudel-music/`, which `.clawhubignore` leaves out of the ClawHub bundle. Covered by `test/plugin.test.mjs`.
+- **Both renderers play Strudel's filters, distortion, delay and reverb** (#68): `lpf` with `resonance`, `hpf` with `hresonance`, `distort` (`"3:0.5"`: amount, volume), `delay` with `delaytime` and `delayfeedback`, and `room` with `roomsize`, `roomfade`, `roomlp` and `roomdim`, each `orbit` with its own delay, as superdough 1.1.0 plays them. Both take them from `src/runtime/effects.mjs`. `offline-render-v2.mjs` plays them through Web Audio's own nodes; `chunked-render.mjs` runs the same arithmetic on its buffers, with an FFT convolver for the reverb, and the unit tests hold the two to each other. All 15 shipped compositions use `room`, 13 `delay`, 7 `hpf` and 2 `distort`, and until now none of it sounded.
+  - Two differences from Strudel are on purpose. Strudel keeps one reverb per orbit and rebuilds it, cutting its tail off, whenever an event asks for another room; here each room has its own reverb, and a tail rings out in the room it started in. Strudel makes the reverb's noise with `Math.random`; here it comes from a seed, so a piece renders the same every time.
+  - `chunked-render.mjs` is slower for it: 3.5 to 18 s for 32 cycles of a shipped composition, against 1 to 3.5 s before, on the same machine. `rain`, with six rooms up to 12 s long, is the slowest.
+  - Covered by `test/effects.test.mjs` (the filters, the distortion curve, the delay and the reverb against node-web-audio-api's own nodes, the convolver against direct convolution) and `test/render-effects.test.mjs`, in each renderer.
 
 ### Fixed
 - **Numeric notes render at the right pitch.** Both renderers treated a number in `note()`, such as `note(57)` or the result of `.add(note(12))`, as Hz instead of a MIDI note number. `note(57)` played at 57 Hz, not A3 (220 Hz). The echo voices in `elliott-theme` and `silas-theme` were affected. `note(0)` played 440 Hz in both; it now plays MIDI note 0. `test/render-pitch.test.mjs` covers both renderers.
@@ -41,8 +45,14 @@
   - The SKILL.md example's kick and hi-hat are a little quieter, and the fog-and-starlight render in README's quick start and in SKILL.md is 32 cycles, so both pass the QA gate again.
   - Covered by `test/render-sample-length.test.mjs`, 18 cases in each renderer, and `test/sounds.test.mjs`.
 - **`chunked-render.mjs`'s pitch shift no longer clicks** (#81). A tonal sample played away from its root note is resampled, then stretched back to its own length. Under the stretch's first grain alone, the note's first 4.5 ms came out near silent and the next 15 ms up to 30 dB too loud. They now play at the sample's own level, and only the first 40 ms of each shifted note change. The click could set a render's peak, so normalization turned the whole piece down: bloom-elliott comes out 3.7 dB louder, at −16.0 LUFS where it was −19.7. No shipped composition shifts a tonal sample. Covered by `test/chunked-pitch-shift.test.mjs`.
+- **A synth note holds for `clip` (`legato`) and `duration`**, as in Strudel. Both renderers held it for the whole event, though samples already followed them. Covered by `test/render-effects.test.mjs`.
+- **`samples-manage.sh add` checks an archive before it extracts it** (#72). It lists every entry first (`unzip -Z1`, `tar -t`) and refuses an absolute path, a `..` component, or anything but a file or a folder. It used to extract, then check the names `unzip -l` printed, with each name cut at its last space and only the first 1,000 checked; a tar archive was checked only for what tar printed while extracting. A tar.gz holding a symlink to a file outside it copied that file into `samples/`. Covered by `test/samples-manage.test.mjs`.
+- **`npm test` passes without `@discordjs/voice`** (#72). Only `play` needs it, so the smoke test notes its absence instead of counting it as a failure.
+- **`dispatch.sh list` shows titles, moods and tempos on macOS** (#72). It read them with `grep -P`, which macOS grep doesn't have, and fell back to file names. Both covered by `test/smoke-and-list.test.mjs`.
 
 ### Changed
+- **A render names each control Strudel plays and it doesn't** (#68): `Not played here: "vowel" (3 events play without it)`, and `--strict` fails on it. The list is superdough 1.1.0's own (`UNPLAYED_CONTROLS` in `src/runtime/sounds.mjs`), so a control Strudel ignores too, such as `color`, passes. No shipped composition uses one. Covered by `test/sounds.test.mjs` and `test/render-effects.test.mjs`.
+- `offline-render-v2.mjs` gives an event's `lpf` superdough's resonance, 1 unless the event sets `resonance`, in place of a fixed Q of 1.5. An event without an `lpf` keeps the 6 kHz lowpass this renderer has always added.
 - **SKILL.md rewritten against OpenClaw 2026.9.8 and ClawHub CLI 0.23.3.**
   - The frontmatter is `name`, `description` and one-line JSON `metadata`.
   - Installers are `brew` (ffmpeg) and `uv` (demucs). OpenClaw silently dropped the old `script` and `apt` kinds.
@@ -66,6 +76,11 @@
 - **CI no longer publishes to ClawHub** (#69). Its publish job ran on every push to `main` that changed the version, with no dry run and no one deciding, and its last two runs went red after they had published. CONTRIBUTING.md § Releasing has the manual steps: a dry run from a fresh clone, a check of the file list, then figs publishes and confirms the result on ClawHub.
 
 ### Removed
+- `.github/workflows/stale.yml` (#72). The stale bot closed real defects and asks that still stood, among them #51, #52 and #61.
+- `src/runtime/synth.mjs`, which nothing imported (#72). Its highpass read `hpf`, which Strudel never sets (it sets `hcutoff`), and took a plain first difference whatever the cutoff, so #68 had nothing to lift from it.
+- The `@strudel/webaudio` dependency, which nothing imported (#72). `superdough`, `@strudel/draw` and `nanostores` went with it.
+- `output/solarstone-frisson-clone.mp3`, a 7.5 MB render committed past `.gitignore` (#72).
+- The root `bank-manifest.json`, one bank's pitch analysis, moved beside the composition that uses it, as `src/compositions/hallur-bank-manifest.json` (#72).
 - The `clawhub` devDependency (#69). Nothing in the repository runs it now; the release steps use `npx -y clawhub@0.23.3`.
 - `docs/TESTING.md`, `docs/testing-checklist.md` and `docs/PROMOTION.md`, which described the retired release path through the private fork `strudel-music-dev` (#69).
 

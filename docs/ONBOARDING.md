@@ -119,8 +119,8 @@ The gate checks for dropouts, for energy piled below 320 Hz, for loudness (targe
 ### Long renders
 
 A render runs in its own Node process, so it can't stall the OpenClaw gateway. It can outlive a
-tool call, though. `chunked-render.mjs` takes about a second per minute of audio;
-`offline-render-v2.mjs` can take as long as the audio itself. For anything long, use `exec` with
+tool call, though. `chunked-render.mjs` takes about 2 to 8 seconds per minute of audio, more with
+more reverb; `offline-render-v2.mjs` can take as long as the audio itself. For anything long, use `exec` with
 `background: true` and a `timeoutSeconds`, or `sessions_spawn`. Tell the person a render is
 under way.
 
@@ -160,13 +160,17 @@ What the renderers implement today:
 .speed(2)                                           // sample playback rate
 .loop(1)                                            // repeat a sample until its event ends
 .clip(1)                                            // cut a sample at the end of its event
-.lpf(800)                                           // low-pass: offline-render-v2.mjs only
+.lpf(800).hpf(200)                                  // low-pass and high-pass filters
+.distort("2:0.5")                                   // distortion: amount, then volume
+.delay(0.4).delaytime(0.25).delayfeedback(0.5)      // echoes
+.room(0.5).roomsize(4)                              // reverb
 ```
 
 Without `loop` or `clip`, a sample plays once, to its end, as in Strudel (#75).
 
-What they ignore without a word: `.room()`, `.delay()`, `.hpf()`, `.distort()`, `.bank()`, and
-every other effect (#68). Strudel's own site plays them; these renderers don't.
+Other effects, such as `.vowel()`, `.crush()`, `.phaser()`, `.velocity()` or `.bank()`, don't
+play here (#68), though Strudel's own site plays them. The render names each one it skips, and
+`--strict` fails on them.
 
 ### Structure
 
@@ -250,8 +254,8 @@ Read [KNOWN-PITFALLS.md](KNOWN-PITFALLS.md). The short version:
 3. **Root notes:** an undeclared pitched sample is assumed to be C4.
 4. **Loudness:** check every render.
 5. **Missing sounds and effects:** a sound the renderers don't know is dropped, or replaced by a
-   440 Hz tone, and listed after the render (`--strict` fails it). Effects they don't know are
-   ignored without a word (#68).
+   440 Hz tone, and listed after the render (`--strict` fails it). So is an effect they don't
+   play (#68).
 
 ## Where to learn more
 
@@ -268,7 +272,7 @@ Read [KNOWN-PITFALLS.md](KNOWN-PITFALLS.md). The short version:
 | Set up | `npm run setup` |
 | Smoke test | `npm test` |
 | Render (fast) | `node src/runtime/chunked-render.mjs <in.js> <out.wav> <cycles>` |
-| Render (with lpf) | `bash scripts/dispatch.sh render <in.js> [cycles] [bpm]` |
+| Render (to WAV and MP3) | `bash scripts/dispatch.sh render <in.js> [cycles] [bpm]` |
 | WAV to MP3 | `ffmpeg -i in.wav -codec:a libmp3lame -b:a 192k out.mp3 -y` |
 | Check a render | `uv run --no-project --with numpy --with soundfile python scripts/qa-gate.py out.wav` |
 | List samples | `bash scripts/samples-manage.sh list` |

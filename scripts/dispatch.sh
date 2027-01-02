@@ -95,6 +95,12 @@ _play() {
   fi
 }
 
+# The value of a composition's first `// @<tag> <value>` line, or nothing. sed, not grep -P,
+# which macOS grep doesn't have (#72).
+_tag() {
+  sed -n "/@$1[[:space:]]/{s/.*@$1[[:space:]][[:space:]]*//p;q;}" "$2"
+}
+
 _list() {
   echo "🎵 Available Compositions"
   echo "========================="
@@ -102,9 +108,9 @@ _list() {
     [ -f "$f" ] || continue
     local name title mood tempo
     name=$(basename "$f" .js)
-    title=$(grep -oP '@title\s+\K.*' "$f" 2>/dev/null || echo "$name")
-    mood=$(grep -oP '@mood\s+\K.*' "$f" 2>/dev/null || echo "—")
-    tempo=$(grep -oP '@tempo\s+\K.*' "$f" 2>/dev/null || echo "—")
+    title=$(_tag title "$f"); [ -n "$title" ] || title=$name
+    mood=$(_tag mood "$f"); [ -n "$mood" ] || mood="—"
+    tempo=$(_tag tempo "$f"); [ -n "$tempo" ] || tempo="—"
     printf "  %-25s %s (mood: %s, tempo: %s)\n" "$name" "$title" "$mood" "$tempo"
   done
   echo ""

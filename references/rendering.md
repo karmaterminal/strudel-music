@@ -85,12 +85,13 @@ ffmpeg -i output.wav -af "alimiter=limit=0.9:attack=5:release=50" output-limited
 
 ## The Legacy Codepath
 
-`render.mjs` → `synth.mjs` is the older path. It exists in the repo but `offline-render-v2.mjs` supersedes it for all composition rendering. The legacy path has known issues with slice boundary seams. Use `offline-render-v2.mjs`.
+`render.mjs` → `synth.mjs` was the older path. `render.mjs` went in 1.2.1 and `synth.mjs` in #72; use `offline-render-v2.mjs` or `chunked-render.mjs`.
 
 ## Quick Reference
 
 ```bash
 # Compose, render, convert, check
+mkdir -p output
 node src/runtime/offline-render-v2.mjs src/compositions/my-track.js output/my-track.wav 64 120
 ffmpeg -y -i output/my-track.wav -codec:a libmp3lame -b:a 192k output/my-track.mp3
 ffmpeg -i output/my-track.mp3 -af loudnorm=print_format=json -f null /dev/null 2>&1 | grep -E "input_i|input_tp|input_lra"

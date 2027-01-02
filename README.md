@@ -22,7 +22,8 @@ tests pass. The 2026-10 audit ([docs/audit-2026-10.md](docs/audit-2026-10.md)) f
 
 - There are two renderers that behave differently
   ([#67](https://github.com/karmaterminal/strudel-music/issues/67)).
-- Neither renderer implements reverb, delay, highpass or distortion
+- Both renderers play Strudel's lowpass, highpass, distortion, delay and reverb, but not its other
+  effects, such as `vowel`, `crush` or `phaser`. A render names each control it skips
   ([#68](https://github.com/karmaterminal/strudel-music/issues/68)).
 - Audio deconstruction is manual, and its stage scripts are on unmerged branches
   ([#61](https://github.com/karmaterminal/strudel-music/issues/61)).
@@ -43,8 +44,8 @@ ffmpeg -i /tmp/fog.wav -codec:a libmp3lame -b:a 192k /tmp/fog.mp3 -y
 uv run --no-project --with numpy --with soundfile python scripts/qa-gate.py /tmp/fog.wav
 ```
 
-That renders 128 s of audio in a second or two, and the QA gate passes it: no dropouts, −14.2
-LUFS, true peak −3.0 dBFS.
+That renders 128 s of audio in about five seconds, most of it the piece's reverb, and the QA gate
+passes it: no dropouts, −14.1 LUFS, true peak −3.0 dBFS.
 
 ## Install as a skill
 
@@ -85,15 +86,23 @@ rendering, composition rules, voice streaming and security.
 | Arguments | `<in.js> [out.wav] [cycles] [chunk size]` | `<in.js> [out.wav] [cycles] [bpm]` |
 | Flags | `--strict`, `--samples=<dir>` | `--strict`, `--samples=<dir>`, `--prebake=<file>` |
 | Used by | SKILL.md, docs/ONBOARDING.md, CI | `scripts/dispatch.sh`, `npm run render`, CI |
-| Speed | about 1 s per minute of audio | up to about 1 s per second of audio |
+| Speed | about 2 to 8 s per minute of audio, most of it reverb | up to about 1 s per second of audio |
 | Unknown sound | dropped, and listed after the render | a triangle tone (440 Hz without a note), listed after the render |
-| Filters | none | `lpf` / `cutoff` |
+| Filters | `lpf`, `hpf` | the same, and a 6 kHz lowpass on every event without an `lpf` |
+| Effects | `distort`, `delay`, `room` | the same, through Web Audio nodes |
 | Sample length | as in Strudel (below) | the same |
 
 Both renderers read `s`, `n`, `note`, `freq`, `gain`, `pan`, `speed`, `unit`, `begin`, `end`,
 `clip`, `loop`, `loopBegin`, `loopEnd` and an ADSR envelope (`attack`, `decay`, `sustain`,
-`release`); `loopAt` works through `speed` and `unit`. They ignore every other control, including
-`.room()`, `.delay()`, `.hpf()` and `.distort()`. A `setcpm()` in the composition sets the tempo.
+`release`); `loopAt` works through `speed` and `unit`. They play Strudel's `lpf` (with
+`resonance`), `hpf` (with `hresonance`), `distort` (`"3:0.5"` is amount and volume), `delay` (with
+`delaytime` and `delayfeedback`) and `room` (with `roomsize`, `roomfade`, `roomlp` and `roomdim`),
+each `orbit` with its own delay, as superdough 1.1.0 does (`src/runtime/effects.mjs`). Two
+differences are on purpose: each room gets its own reverb, so a tail rings out in the room it
+started in, where Strudel rebuilds an orbit's one reverb and cuts the tail off; and the reverb's
+noise comes from a fixed seed, so a piece renders the same every time. A control Strudel plays and
+they don't, such as `vowel`, `crush`, `velocity` or `bank`, is named after the render, and
+`--strict` fails on it. A `setcpm()` in the composition sets the tempo.
 Synths are `sine`, `triangle`, `square` and `sawtooth`, and noise is `white`, `pink` or `brown`.
 Any folder of WAVs in `samples/` (PCM at 8 to 32 bits, or float) is a sound named after the
 folder, and `n` picks a file, wrapping around as in Strudel.
@@ -171,8 +180,8 @@ only the banks that are missing. A clone also has 32 committed `bloom_*` samples
 else's recording, and the ClawHub bundle leaves them out.
 
 Add packs with `bash scripts/samples-manage.sh add <url-or-dir>`; it enforces a size cap
-(`STRUDEL_MAX_DOWNLOAD_MB`), an optional host allowlist (`STRUDEL_ALLOWED_HOSTS`), MIME checks and
-zip-slip protection. In `chunked-render.mjs`, pitched samples take their root note from
+(`STRUDEL_MAX_DOWNLOAD_MB`), an optional host allowlist (`STRUDEL_ALLOWED_HOSTS`) and MIME checks,
+and refuses an archive with an absolute path, a `..` or a link in it before extracting anything. In `chunked-render.mjs`, pitched samples take their root note from
 `samples/strudel.json` or their file name; `offline-render-v2.mjs` ignores root notes (#67). Free
 packs: [references/cc-sample-packs-catalog.md](references/cc-sample-packs-catalog.md).
 

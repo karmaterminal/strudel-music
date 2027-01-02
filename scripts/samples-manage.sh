@@ -62,6 +62,56 @@ _validate_archive_mime() {
   esac
 }
 
+# Every entry of an archive is checked before anything is extracted (#72). Refused: an absolute
+# path, a `..` component, and anything but a file or a folder, such as a symlink or a hard link.
+# With $3 set to 1 (zips), type ? passes for a name that doesn't end in /: zipinfo prints ? when a
+# zip stores Unix permissions without the file type, as Python's zipfile.writestr() does, and unzip
+# extracts such an entry as a plain file. The check after extracting makes sure of that.
+_check_entry() {
+  local type="$1" entry="$2" unknown_ok="${3:-0}"
+  local up='(^|[/\\])[.][.]([/\\]|$)'
+  if [ -z "$entry" ]; then
+    echo "❌ Archive entry with no name. Aborting."
+  elif [[ "$entry" == /* || "$entry" == \\* || "$entry" =~ ^[A-Za-z]: ]]; then
+    echo "❌ Archive entry with an absolute path: $entry. Aborting."
+  elif [[ "$entry" =~ $up ]]; then
+    echo "❌ Archive entry that climbs out with '..': $entry. Aborting."
+  elif [ "$type" = "?" ] && [ "$unknown_ok" = 1 ] && [[ "$entry" != */ ]]; then
+    return 0
+  elif [ "$type" != "-" ] && [ "$type" != "d" ]; then
+    echo "❌ Archive entry that isn't a file or a folder (type $type): $entry. Aborting."
+  else
+    return 0
+  fi
+  return 1
+}
+
+# Checks the entries listed in two files: one type letter per line (the first character of a long
+# listing: - d l h ...) and one name per line, in the same order. $3 goes to _check_entry.
+_check_entries() {
+  local types="$1" names="$2" unknown_ok="${3:-0}" type entry
+  if [ ! -s "$names" ] || [ "$(wc -l < "$types")" -ne "$(wc -l < "$names")" ]; then
+    echo "❌ Couldn't list the archive's entries. Aborting."
+    return 1
+  fi
+  while IFS= read -r type <&3 && IFS= read -r entry <&4; do
+    _check_entry "$type" "$entry" "$unknown_ok" || return 1
+  done 3<"$types" 4<"$names"
+}
+
+# After extracting: whatever the listing said, only plain files and folders may have come out.
+_check_extracted() {
+  local odd
+  odd=$(find "$1" ! -type f ! -type d -print 2>/dev/null) || {
+    echo "❌ Couldn't check what the archive unpacked. Aborting."
+    return 1
+  }
+  if [ -n "$odd" ]; then
+    echo "❌ The archive unpacked something that isn't a file or a folder. Aborting."
+    return 1
+  fi
+}
+
 _add_from_url() {
   local URL="$1"
   local TMP FILENAME
@@ -98,37 +148,35 @@ _add_from_url() {
 
   case "$FILENAME" in
     *.zip)
+      # zipinfo: one name per line, then the long listing (its file arguments leave out the
+      # header and totals), whose first character is the entry's type.
+      { unzip -Z1 "$TMP/$FILENAME" > "$TMP/names" && unzip -Z -s "$TMP/$FILENAME" '*' | cut -c1 > "$TMP/types"; } 2>/dev/null
+      _check_entries "$TMP/types" "$TMP/names" 1 || {
+        rm -rf "$TMP"
+        return 1
+      }
       echo "Extracting ZIP..."
-      # Zip slip protection: extract to temp, then validate all paths
-      unzip -q "$TMP/$FILENAME" -d "$TMP/extracted"
-      # Check for path traversal in extracted files
-      while IFS= read -r entry; do
-        RESOLVED=$(realpath -m "$TMP/extracted/$entry" 2>/dev/null)
-        if [[ "$RESOLVED" != "$TMP/extracted"* ]]; then
-          echo "❌ ZIP SLIP DETECTED: $entry escapes extraction directory. Aborting."
-          rm -rf "$TMP"
-          return 1
-        fi
-      done < <(unzip -l "$TMP/$FILENAME" 2>/dev/null | awk 'NR>3{print $NF}' | grep -v '^$' | head -1000)
-      ;;
-    *.tar.gz|*.tgz)
-      echo "Extracting tar.gz..."
-      mkdir -p "$TMP/extracted"
-      # Tar automatically strips leading ../ but verify anyway
-      tar xzf "$TMP/$FILENAME" -C "$TMP/extracted" --no-same-owner 2>&1 | grep -i "refused\|absolute\|\.\./" && {
-        echo "❌ Archive contains suspicious paths. Aborting."
+      unzip -q "$TMP/$FILENAME" -d "$TMP/extracted" || {
+        echo "❌ Couldn't extract $FILENAME"
         rm -rf "$TMP"
         return 1
-      } || true
+      }
       ;;
-    *.tar)
-      echo "Extracting tar..."
-      mkdir -p "$TMP/extracted"
-      tar xf "$TMP/$FILENAME" -C "$TMP/extracted" --no-same-owner 2>&1 | grep -i "refused\|absolute\|\.\./" && {
-        echo "❌ Archive contains suspicious paths. Aborting."
+    *.tar.gz|*.tgz|*.tar)
+      local Z=""
+      [[ "$FILENAME" == *.tar ]] || Z=z
+      { tar -t${Z}f "$TMP/$FILENAME" > "$TMP/names" && tar -t${Z}vf "$TMP/$FILENAME" | cut -c1 > "$TMP/types"; } 2>/dev/null
+      _check_entries "$TMP/types" "$TMP/names" || {
         rm -rf "$TMP"
         return 1
-      } || true
+      }
+      echo "Extracting ${FILENAME##*.}..."
+      mkdir -p "$TMP/extracted"
+      tar -x${Z}f "$TMP/$FILENAME" -C "$TMP/extracted" --no-same-owner || {
+        echo "❌ Couldn't extract $FILENAME"
+        rm -rf "$TMP"
+        return 1
+      }
       ;;
     *.wav|*.WAV)
       local NAME="${FILENAME%.*}"
@@ -144,6 +192,11 @@ _add_from_url() {
       return 1
       ;;
   esac
+
+  _check_extracted "$TMP/extracted" || {
+    rm -rf "$TMP"
+    return 1
+  }
 
   local FOUND=0
   while IFS= read -r wav; do

@@ -19,8 +19,8 @@ resurrection sequence (#65).
 | `src/runtime/chunked-render.mjs` | Fast renderer, hand-mixed buffers. Recommended by SKILL.md |
 | `src/runtime/offline-render-v2.mjs` | `OfflineAudioContext` renderer. Used by `dispatch.sh`, `npm run render` and CI |
 | `src/runtime/smoke-test.mjs` | `npm test`: Strudel loads, samples are present |
-| `src/runtime/synth.mjs` | Imported by nothing (#72) |
-| `src/runtime/sounds.mjs` | What both renderers share: drum-name aliases, sample picking, WAV decoding, noise, how long a sample plays and its envelope (Strudel's rule), the problem report behind `--strict` |
+| `src/runtime/sounds.mjs` | What both renderers share: drum-name aliases, sample picking, WAV decoding, noise, how long a sample plays and its envelope (Strudel's rule), the problem report behind `--strict` and the controls neither renderer plays |
+| `src/runtime/effects.mjs` | The effects both renderers share (#68): superdough's filters, distortion, delay and reverb impulse, and the FFT convolver chunked-render plays reverb through |
 | `src/stream/pipe-to-vc.mjs` | WAV to Opus on stdout |
 | `scripts/dispatch.sh` | render, play, list, samples, concert |
 | `scripts/vc-play.mjs` | Discord voice playback (needs `DISCORD_BOT_TOKEN`) |
@@ -47,7 +47,8 @@ git status --porcelain              # tests must leave the tree clean
 
 CI (`.github/workflows/ci.yml`) runs these plus a strict render of every shipped composition
 with both renderers, a frontmatter check and a secret scan. A strict render fails on a sound with
-no sample or synth, a dropped event or a warning from Strudel.
+no sample or synth, a dropped event, a control Strudel plays that the renderer doesn't, or a
+warning from Strudel.
 
 ## Rules
 

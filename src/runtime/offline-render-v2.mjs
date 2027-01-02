@@ -9,7 +9,8 @@
  *          [--strict] [--samples=<dir>] [--prebake=<file>]
  *
  * --strict exits with status 2, after writing the file, if any event names a sound with no
- * sample or synth, any event is dropped, or Strudel logs a warning or error for the pattern.
+ * sample or synth, any event is dropped, an event carries a control this renderer doesn't play
+ * (sounds.mjs UNPLAYED_CONTROLS), or Strudel logs a warning or error for the pattern.
  * --samples reads sample banks from <dir> instead of the repo's samples/.
  */
 
@@ -17,6 +18,9 @@ import { readFileSync, writeFileSync, readdirSync, existsSync, statSync } from '
 import { createRequire } from 'module';
 import path from 'path';
 import { findBank, pickSample, decodeWav, NOISES, makeNoise, trackProblems, samplePlayback } from './sounds.mjs';
+import {
+  eventDistortion, distortionCurve, eventDelay, nextRoom, roomKey, reverbImpulse,
+} from './effects.mjs';
 
 const require = createRequire(import.meta.url);
 const problems = trackProblems({ unplayable: 'played as a triangle tone' });
@@ -409,8 +413,101 @@ function noiseBuffer(type) {
   return noiseBuffers.get(type);
 }
 
+// ── Effects: superdough's distortion, delay and reverb (effects.mjs, #68) ──
+
+// distort as a WaveShaperNode, whose curve covers inputs from -range to range.
+const SHAPER_RANGE = 4;
+const curves = new Map(); // "distort|distortvol" → curve
+function distortionNodes(v) {
+  const shaper = eventDistortion(v);
+  if (!shaper) return null;
+  const key = `${v.distort}|${v.distortvol}`;
+  if (!curves.has(key)) curves.set(key, distortionCurve(shaper, SHAPER_RANGE));
+  const scale = offCtx.createGain();
+  scale.gain.value = 1 / SHAPER_RANGE;
+  const ws = offCtx.createWaveShaper();
+  ws.curve = curves.get(key);
+  scale.connect(ws);
+  return { input: scale, output: ws };
+}
+
+// One delay per orbit, as in superdough: a DelayNode fed back through a gain. Each event that
+// sends to it sets its time and feedback from where it starts, if they change.
+const delays = new Map(); // orbit → { node, feedback, time, fb }
+function delayFor(orbit, { time, feedback }, at) {
+  let delay = delays.get(orbit);
+  if (!delay) {
+    const node = offCtx.createDelay(1);
+    const gain = offCtx.createGain();
+    node.delayTime.value = time;
+    gain.gain.value = feedback;
+    node.connect(gain);
+    gain.connect(node);
+    node.connect(compressor);
+    delay = { node, feedback: gain, time, fb: feedback };
+    delays.set(orbit, delay);
+  }
+  if (delay.time !== time) delay.node.delayTime.setValueAtTime((delay.time = time), at);
+  if (delay.fb !== feedback) delay.feedback.gain.setValueAtTime((delay.fb = feedback), at);
+  return delay.node;
+}
+
+// superdough keeps one reverb per orbit and rebuilds it when an event asks for another room.
+// Here each room has its own ConvolverNode, so a tail rings out in the room it started in.
+const rooms = new Map();   // orbit → its room now
+const reverbs = new Map(); // room key → ConvolverNode
+function reverbFor(orbit, v) {
+  const room = nextRoom(rooms.get(orbit), v);
+  rooms.set(orbit, room);
+  const key = roomKey(room);
+  if (!reverbs.has(key)) {
+    const impulse = reverbImpulse(room, sampleRate);
+    const buffer = offCtx.createBuffer(2, impulse[0].length, sampleRate);
+    impulse.forEach((data, ch) => buffer.copyToChannel(data, ch));
+    const convolver = offCtx.createConvolver(); // normalize stays true, as in superdough
+    convolver.buffer = buffer;
+    convolver.connect(compressor);
+    reverbs.set(key, convolver);
+  }
+  return reverbs.get(key);
+}
+
+// Connects an event's chain after its gain: distortion, the pan, the output, and its sends.
+function connectOutput(v, gn, pnr, hapStart) {
+  const shaper = distortionNodes(v);
+  let last = gn;
+  if (shaper) {
+    gn.connect(shaper.input);
+    last = shaper.output;
+  }
+  last.connect(pnr);
+  pnr.connect(compressor);
+  // superdough pans only an event with a pan, so without one the sends get it as it is.
+  const send = v.pan === undefined ? last : pnr;
+  const orbit = String(v.orbit ?? 1);
+  const delay = eventDelay(v);
+  if (delay) {
+    const amount = offCtx.createGain();
+    amount.gain.value = delay.amount;
+    send.connect(amount);
+    amount.connect(delayFor(orbit, delay, hapStart));
+  }
+  if (Number(v.room) > 0) {
+    const amount = offCtx.createGain();
+    amount.gain.value = Number(v.room);
+    send.connect(amount);
+    amount.connect(reverbFor(orbit, v));
+  }
+}
+
+// Strudel plays events in time order, which is the order an orbit's delay and reverb settings
+// change in.
+const inOrder = haps.map((hap, i) => [hap, i])
+  .sort(([a, i], [b, j]) => (Number(a.whole?.begin ?? 0) - Number(b.whole?.begin ?? 0)) || i - j)
+  .map(([hap]) => hap);
+
 let scheduled = 0;
-for (const hap of haps) {
+for (const hap of inOrder) {
   // Strudel plays an event once, where it starts (cyclist.mjs). A query can split a long event
   // into fragments with the same whole arc; hasOnset() is true only for the first. Without this
   // filter, samples get stacked N times at the same start time (#22 v7, #75).
@@ -419,7 +516,9 @@ for (const hap of haps) {
   const startCycle = hap.whole?.begin ?? hap.part?.begin ?? 0;
   const endCycle = hap.whole?.end ?? hap.part?.end ?? startCycle + 0.25;
   const hapStart = startCycle / actualCps;
-  const hapDur = (endCycle - startCycle) / actualCps;
+  // How long superdough holds a synth note: the event's length, times clip (legato) if it has
+  // one, or its duration if it sets one (Strudel's hap.duration).
+  const hapDur = hap.whole ? Number(hap.duration) / actualCps : (endCycle - startCycle) / actualCps;
 
   if (hapStart >= actualDuration || hapStart < 0) continue;
 
@@ -432,7 +531,9 @@ for (const hap of haps) {
   const gain = Math.min(v.gain ?? 0.3, 1.0);
   if (gain <= 0.001) continue; // Skip silent haps (saves memory on masked layers)
   const sound = v.s || '';
-  const lpf = v.lpf ?? v.cutoff ?? 6000;
+  // Every event goes through a lowpass here: the event's, as superdough makes it, or else a
+  // gentle one at 6 kHz that this renderer has always added.
+  const [lpf, lpq] = v.cutoff !== undefined ? [Number(v.cutoff), v.resonance ?? 1] : [6000, 1.5];
   const attack = v.attack ?? 0.005;
   const decay = v.decay ?? 0.1;
   const sustain = v.sustain ?? 0.7;
@@ -472,7 +573,17 @@ for (const hap of haps) {
     const flt = offCtx.createBiquadFilter();
     flt.type = 'lowpass';
     flt.frequency.setValueAtTime(Math.min(lpf, sampleRate / 2 - 100), hapStart);
-    flt.Q.setValueAtTime(1.5, hapStart);
+    flt.Q.setValueAtTime(lpq, hapStart);
+    // and a highpass, if the event has one (hpf)
+    let filtered = flt;
+    if (v.hcutoff !== undefined) {
+      const hpf = offCtx.createBiquadFilter();
+      hpf.type = 'highpass';
+      hpf.frequency.setValueAtTime(Number(v.hcutoff), hapStart);
+      hpf.Q.setValueAtTime(v.hresonance ?? 1, hapStart);
+      flt.connect(hpf);
+      filtered = hpf;
+    }
     
     // Panner
     const pnr = offCtx.createStereoPanner();
@@ -504,9 +615,8 @@ for (const hap of haps) {
       for (const [t, level] of ramps) gn.gain.linearRampToValueAtTime(level * gain, hapStart + t);
 
       src.connect(flt);
-      flt.connect(gn);
-      gn.connect(pnr);
-      pnr.connect(compressor);
+      filtered.connect(gn);
+      connectOutput(v, gn, pnr, hapStart);
 
       src.start(hapStart, play.offset);
       src.stop(hapStart + play.stop);
@@ -541,14 +651,14 @@ for (const hap of haps) {
       gn.gain.linearRampToValueAtTime(0, endTime + 0.01);
 
       osc.connect(flt);
-      flt.connect(gn);
-      gn.connect(pnr);
-      pnr.connect(compressor);
+      filtered.connect(gn);
+      connectOutput(v, gn, pnr, hapStart);
 
       osc.start(hapStart);
       osc.stop(endTime + 0.05);
     }
     
+    problems.controls(v);
     scheduled++;
   } catch (e) {
     problems.dropped(`couldn't schedule it (${e.message})`);

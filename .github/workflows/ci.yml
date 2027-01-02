@@ -38,9 +38,9 @@ jobs:
       - name: Render test (fog-and-starlight)
         run: npm run test:render
 
-      # --strict fails a render that names a sound with no sample or synth, drops an event, or
-      # draws a warning from Strudel. offline-render-v2 is slow, so it renders 2 cycles;
-      # chunked-render renders 32.
+      # --strict fails a render that names a sound with no sample or synth, drops an event, uses
+      # a control the renderer doesn't play, or draws a warning from Strudel. offline-render-v2
+      # is slow, so it renders 2 cycles; chunked-render renders 32.
       - name: Render all compositions (strict, both renderers)
         run: |
           set -euo pipefail

@@ -1,7 +1,9 @@
 // `samples-manage.sh add <url>` checks every entry of an archive before it extracts anything
 // (#72): it refuses absolute paths, `..` components, and entries that aren't files or folders,
-// such as symlinks. The archives come from a server on 127.0.0.1, and the script runs from a
-// copy in a temporary folder, so it adds to that folder's samples/ and never to the repo's.
+// such as symlinks. A zip entry stored without a file type, as Python's zipfile writes it, passes
+// as a file, and after extracting the script checks that only files and folders came out. The
+// archives come from a server on 127.0.0.1, and the script runs from a copy in a temporary
+// folder, so it adds to that folder's samples/ and never to the repo's.
 // Run with: npm run test:unit
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -42,6 +44,24 @@ function renameInZip(file, from, to) {
   writeFileSync(file, bytes);
 }
 
+// Python's zipfile.writestr() stores a file's mode as 0o600 << 16, with no file type, so zipinfo
+// lists the entry as type ?. This writes the same into a zip that zip made, for every file entry.
+function dropFileTypes(file) {
+  const bytes = readFileSync(file);
+  let at = 0, count = 0;
+  while ((at = bytes.indexOf('PK\x01\x02', at, 'latin1')) !== -1) {
+    const nameLength = bytes.readUInt16LE(at + 28);
+    const name = bytes.toString('utf8', at + 46, at + 46 + nameLength);
+    if (!name.endsWith('/')) {
+      bytes.writeUInt32LE((0o600 << 16) >>> 0, at + 38);
+      count++;
+    }
+    at += 46;
+  }
+  assert.ok(count > 0, `no file entries in ${file}`);
+  writeFileSync(file, bytes);
+}
+
 before(() => {
   if (skip) return;
   dir = mkdtempSync(path.join(tmpdir(), 'strudel-samples-manage-'));
@@ -65,6 +85,8 @@ before(() => {
   sh(work, `zip -q ${out('abs.zip')} pack/c.wav`);
   renameInZip(out('abs.zip'), 'pack/c.wav', '/ack/c.wav');
   sh(work, `tar -cPf ${out('abs.tar')} ${path.join(work, 'pack', 'c.wav')}`);
+  sh(work, `zip -q ${out('python.zip')} "pack/a b.wav" pack/c.wav`);
+  dropFileTypes(out('python.zip'));
   server = createServer((req, res) => {
     const file = path.join(served, path.basename(req.url));
     if (!existsSync(file)) return res.writeHead(404).end();
@@ -84,9 +106,11 @@ after(() => {
 });
 
 // Runs `samples-manage.sh add <archive's url>` from a fresh copy of the script, with unzip and
-// tar on PATH behind stand-ins that log each call. Resolves with the exit status, the output,
-// the calls and what landed in samples/.
-function add(archive) {
+// tar on PATH behind stand-ins that log each call. With `plant`, the unzip stand-in also puts a
+// symlink to a file outside the samples into the folder it extracted to, as if the archive had
+// held one that its listing didn't show. Resolves with the exit status, the output, the calls and
+// what landed in samples/.
+function add(archive, { plant = false } = {}) {
   const copy = mkdtempSync(path.join(dir, 'copy-'));
   mkdirSync(path.join(copy, 'scripts'));
   copyFileSync(path.join(root, 'scripts', 'samples-manage.sh'), path.join(copy, 'scripts', 'samples-manage.sh'));
@@ -94,7 +118,10 @@ function add(archive) {
   mkdirSync(bin);
   for (const tool of ['unzip', 'tar']) {
     const real = spawnSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
-    writeFileSync(path.join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> "${path.join(copy, 'calls')}"\nexec "${real}" "$@"\n`);
+    const planting = plant && tool === 'unzip'
+      ? `if [ "$1" = -q ]; then mkdir -p "$4/pack" && ln -s "${path.join(dir, 'work', 'secret.txt')}" "$4/pack/planted.wav"; fi\n`
+      : '';
+    writeFileSync(path.join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> "${path.join(copy, 'calls')}"\n"${real}" "$@" || exit $?\n${planting}`);
     chmodSync(path.join(bin, tool), 0o755);
   }
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' };
@@ -123,6 +150,24 @@ test('a zip and a tar.gz of plain files are added, names with spaces included', 
     assert.equal(status, 0, output);
     assert.deepEqual(landed.filter((f) => f.endsWith('.wav')), ['pack/a b.wav', 'pack/c.wav'], `${archive}: ${output}`);
   }
+});
+
+test('a zip whose entries have no file type, as Python writes them, is added', { skip }, async () => {
+  const listing = spawnSync('unzip', ['-Z', '-s', path.join(served, 'python.zip'), '*'], { encoding: 'utf8' }).stdout;
+  assert.match(listing, /^\?rw-------/m, listing);
+  const { status, output, landed, contents } = await add('python.zip');
+  assert.equal(status, 0, output);
+  assert.deepEqual(landed.filter((f) => f.endsWith('.wav')), ['pack/a b.wav', 'pack/c.wav'], output);
+  assert.deepEqual(contents, ['RIFF one', 'RIFF two']);
+});
+
+test('a link that appears only once extracted is refused before anything is copied', { skip }, async () => {
+  const { status, output, calls, landed, contents } = await add('good.zip', { plant: true });
+  assert.notEqual(status, 0, output);
+  assert.match(output, /unpacked something that isn't a file or a folder/);
+  assert.equal(extracted(calls).length, 1, calls.join('\n'));
+  assert.deepEqual(landed, [], `samples/ got ${landed}`);
+  assert.ok(!contents.includes('not a sample'));
 });
 
 for (const [archive, why] of [

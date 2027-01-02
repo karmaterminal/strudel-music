@@ -64,8 +64,11 @@ _validate_archive_mime() {
 
 # Every entry of an archive is checked before anything is extracted (#72). Refused: an absolute
 # path, a `..` component, and anything but a file or a folder, such as a symlink or a hard link.
+# With $3 set to 1 (zips), type ? passes for a name that doesn't end in /: zipinfo prints ? when a
+# zip stores Unix permissions without the file type, as Python's zipfile.writestr() does, and unzip
+# extracts such an entry as a plain file. The check after extracting makes sure of that.
 _check_entry() {
-  local type="$1" entry="$2"
+  local type="$1" entry="$2" unknown_ok="${3:-0}"
   local up='(^|[/\\])[.][.]([/\\]|$)'
   if [ -z "$entry" ]; then
     echo "❌ Archive entry with no name. Aborting."
@@ -73,6 +76,8 @@ _check_entry() {
     echo "❌ Archive entry with an absolute path: $entry. Aborting."
   elif [[ "$entry" =~ $up ]]; then
     echo "❌ Archive entry that climbs out with '..': $entry. Aborting."
+  elif [ "$type" = "?" ] && [ "$unknown_ok" = 1 ] && [[ "$entry" != */ ]]; then
+    return 0
   elif [ "$type" != "-" ] && [ "$type" != "d" ]; then
     echo "❌ Archive entry that isn't a file or a folder (type $type): $entry. Aborting."
   else
@@ -82,16 +87,29 @@ _check_entry() {
 }
 
 # Checks the entries listed in two files: one type letter per line (the first character of a long
-# listing: - d l h ...) and one name per line, in the same order.
+# listing: - d l h ...) and one name per line, in the same order. $3 goes to _check_entry.
 _check_entries() {
-  local types="$1" names="$2" type entry
+  local types="$1" names="$2" unknown_ok="${3:-0}" type entry
   if [ ! -s "$names" ] || [ "$(wc -l < "$types")" -ne "$(wc -l < "$names")" ]; then
     echo "❌ Couldn't list the archive's entries. Aborting."
     return 1
   fi
   while IFS= read -r type <&3 && IFS= read -r entry <&4; do
-    _check_entry "$type" "$entry" || return 1
+    _check_entry "$type" "$entry" "$unknown_ok" || return 1
   done 3<"$types" 4<"$names"
+}
+
+# After extracting: whatever the listing said, only plain files and folders may have come out.
+_check_extracted() {
+  local odd
+  odd=$(find "$1" ! -type f ! -type d -print 2>/dev/null) || {
+    echo "❌ Couldn't check what the archive unpacked. Aborting."
+    return 1
+  }
+  if [ -n "$odd" ]; then
+    echo "❌ The archive unpacked something that isn't a file or a folder. Aborting."
+    return 1
+  fi
 }
 
 _add_from_url() {
@@ -133,7 +151,7 @@ _add_from_url() {
       # zipinfo: one name per line, then the long listing (its file arguments leave out the
       # header and totals), whose first character is the entry's type.
       { unzip -Z1 "$TMP/$FILENAME" > "$TMP/names" && unzip -Z -s "$TMP/$FILENAME" '*' | cut -c1 > "$TMP/types"; } 2>/dev/null
-      _check_entries "$TMP/types" "$TMP/names" || {
+      _check_entries "$TMP/types" "$TMP/names" 1 || {
         rm -rf "$TMP"
         return 1
       }
@@ -174,6 +192,11 @@ _add_from_url() {
       return 1
       ;;
   esac
+
+  _check_extracted "$TMP/extracted" || {
+    rm -rf "$TMP"
+    return 1
+  }
 
   local FOUND=0
   while IFS= read -r wav; do
